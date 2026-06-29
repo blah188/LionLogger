@@ -1,58 +1,66 @@
 #pragma once
 
-#if defined(ESP8266) || defined (ESP32)
-// Have plenty of RAM, expand...
-#define GLOBAL_CHAR_BUFFER_SIZE 512
-#else
-#define GLOBAL_CHAR_BUFFER_SIZE 128
-#endif
-extern char GlobalCharBuffer[GLOBAL_CHAR_BUFFER_SIZE+1];
+// =============================================================================
+// LionLogger — small leveled logger for ESP8266 / ESP32 (Arduino).
+//
+// Targets (bitmask, ILogger::LogTarget): SerialPort | Spiffs (internal FS only).
+// Levels (ILogger::Level): LvlDebug < LvlInfo < LvlWarning < LvlError <
+//   LvlFatal < LvlNone. Anything below the configured level is dropped.
+//
+// Timestamps and dated log file names come from the system clock
+// (time()/localtime()); configure it once (e.g. via configTime()/NTP).
+//
+// Usage:
+//   * Define ONE global instance named `Logger` (declared `extern` below):
+//       MyLogger Logger(ILogger::SerialPort | ILogger::Spiffs, ILogger::LvlDebug);
+//   * Call Logger.Setup() once from setup(); then Log()/Log_P() anywhere.
+//   * Non-copyable (owns OS handles / open files / a task). Header-only.
+//
+// Compile-time configuration (define before including, e.g. via build_flags):
+//   LFS                    — use LittleFS instead of the default SPIFFS.
+//   ASYNC_LOG  (ESP32)     — offload filesystem writes to a FreeRTOS task.
+//                            Strongly recommended on ESP32. Pulls in LionRtosTask.
+//   TASK_NAME  (ESP32)     — tag each line with the FreeRTOS task name + core.
+//   TASK_NAME_LIMIT        — truncate the task name to N chars.
+//   MAX_LOG_ENTRIES_NUMBER — async queue cap (default 16); CORE_LOG — task core.
+//   FS_LOW_SPACE_AUTOCLEAN / MAX_LOG_BYTES — auto-clean policy for EnsureFreeSpace.
+//   KILL_STARTUP_LOGS      — delete dateless "no-NTP" logs on boot.
+//   LIONLOG_SMALL_BUFFER   — stack buffer for short lines (default 96); longer
+//                            lines use a temporary exact-size heap allocation.
+//
+// ⚠️ ESP32 + log clearing: ClearOldLogs() / the filesystem sweep REQUIRE
+//    ASYNC_LOG. On ESP32 without ASYNC_LOG this header fails to compile on
+//    purpose (#error): running the sweep synchronously deadlocked on the FS
+//    semaphore in testing. Either enable ASYNC_LOG or don't clear logs on ESP32.
+// =============================================================================
 
-#if !defined (__AVR_ATtiny85__) && !defined(NO_SD)
-#ifdef SDFAT
-    //#define SPI_DRIVER_SELECT 2
-    #include <SdFat.h>
-    extern SdFat SD;
-    #define SD_FILE_READ O_RDONLY
-    #define SD_FILE_WRITE (O_RDWR | O_CREAT | O_AT_END)
-    #define MySdFile File32
-#else
-    #include <SPI.h>
-    #include <SD.h>
-    #define SD_FILE_READ "r"
-    #define SD_FILE_WRITE "w"
-    #define MySdFile File
+#if !defined(ESP8266) && !defined(ESP32)
+#error "LionLogger targets ESP8266 and ESP32 only."
 #endif
-#endif
-#include <DateTimeProvider.h>
 
-#if defined(ESP8266) || defined(ESP32)
+#include <Arduino.h>
+#include <time.h>
 
+// ---- Filesystem selection: LittleFS (define LFS) or SPIFFS (default) --------
 #ifdef LFS
-#ifdef ESP32
 #include <LittleFS.h>
-//#include <esp_littlefs.h>
-//#define LittleFS LITTLEFS
-#else
-#include <LittleFS.h>
-#endif
+#define LIONLOG_FS LittleFS
 #else
 #ifdef ESP32
 #include <SPIFFS.h>
 #else
 #include <FS.h>
 #endif
-#endif
-
+#define LIONLOG_FS SPIFFS
 #endif
 
 #ifndef ESP32
-// This is useless without esp32
+// Async logging and task-name tagging need FreeRTOS; ESP8266 has neither.
 #undef ASYNC_LOG
 #undef TASK_NAME
 #endif
 
-#if defined(TASK_NAME) 
+#if defined(TASK_NAME)
 #include <freertos/FreeRTOS.h>
 #endif
 
@@ -68,17 +76,14 @@ extern char GlobalCharBuffer[GLOBAL_CHAR_BUFFER_SIZE+1];
 #endif
 #endif
 
-// Undef to save memory/flash
-#define LOG_CLEARING_ENABLED
-
-#if defined (__AVR_ATtiny85__) || (!defined(ESP8266) && !defined(ESP32) && defined(NO_SD))
-#undef LOG_CLEARING_ENABLED
+// Stack buffer for the timestamp prefix and short log lines. Lines longer than
+// this fall back to a short-lived heap allocation sized exactly to the message.
+#ifndef LIONLOG_SMALL_BUFFER
+#define LIONLOG_SMALL_BUFFER 96
 #endif
 
-#ifdef LOG_CLEARING_ENABLED
+// Log rotation / cleanup helpers (ClearOldLogs, EnsureFreeSpace, ...) use Array.
 #include <Array.h>
-#endif
-
 
 #include "ILogger.h"
 
@@ -88,45 +93,30 @@ class MyLogger: public ILogger
 #endif
 {
 private:
-    DateTimeProvider *_dt = NULL;
     byte _targets;
-    uint8_t _pinCs;
     Level _level;
     char _fileName[17];
-    static const char LevelLetters[5];
     uint16_t _errors = 0;
     bool _lowSpace = false; // latched: true while FS free space is below threshold
-#if !defined (__AVR_ATtiny85__) && !defined(NO_SD)
-    bool _sd;
-    MySdFile _logFile;
-#endif
-#if defined(ESP8266) || defined(ESP32)
     File _logFileSpiffs;
-#endif
 #ifdef ESP32
     SemaphoreHandle_t _fsSemaphore;
 #ifdef ASYNC_LOG
     SemaphoreHandle_t _semaphore;
-#endif
-#endif
-#ifdef ASYNC_LOG
     Queue<String *> _2Write;
     int _maxQueueSize = 0;
 #endif
-#ifdef ASYNC_LOG
 #endif
 
 public:
-    MyLogger(byte targets = SerialPort, Level level = LvlDebug, uint8_t pinCs = 10)
+    MyLogger(byte targets = SerialPort, Level level = LvlDebug)
 #ifdef ASYNC_LOG
     : RtosTask(true)
 #endif
     {
         _targets = targets;
         _level = level;
-        _pinCs = pinCs;
-
-        _fileName[sizeof(_fileName)-1] = 0;
+        _fileName[sizeof(_fileName) - 1] = 0;
 
 #ifdef ESP32
         _fsSemaphore = xSemaphoreCreateMutex();
@@ -136,112 +126,50 @@ public:
 #endif
     }
 
-    void Setup(bool initSd = true)
+    // Owns OS handles / open files / (async) a FreeRTOS task and is meant to be
+    // a single global instance; copying would duplicate/double-free those.
+    MyLogger(const MyLogger &) = delete;
+    MyLogger &operator=(const MyLogger &) = delete;
+
+    void Setup()
     {
-
-#ifdef LFS
-#ifdef ESP32
-        if (!LittleFS.begin(true))
+#if defined(ESP32) && defined(LFS)
+        if (!LittleFS.begin(true)) // format on failed mount (ESP32 only)
 #else
-        if (!LittleFS.begin())
-#endif        
-            Serial.printf_P( PSTR("An Error has occurred while mounting LittleFS\n"));
+        if (!LIONLOG_FS.begin())
+#endif
+            Serial.printf_P(PSTR("An Error has occurred while mounting the filesystem\n"));
         else
         {
 #ifdef KILL_STARTUP_LOGS
-            LittleFS.remove("00-00-00.log");
-            LittleFS.remove("00-00-1970.log");
-            LittleFS.remove("01-01-1970.log");
-            LittleFS.remove("01-01-70.log");
+            LIONLOG_FS.remove("/00-00-00.log");
+            LIONLOG_FS.remove("/00-00-1970.log");
+            LIONLOG_FS.remove("/01-01-1970.log");
+            LIONLOG_FS.remove("/01-01-70.log");
 #endif
-            Serial.printf_P(PSTR("LittleFS started\n"));
+            Serial.printf_P(PSTR("Filesystem started\n"));
         }
-#endif
-#ifdef USE_SPIFFS
-        if (!SPIFFS.begin())
-            Serial.printf_P(PSTR("An Error has occurred while mounting SPIFFS\n"));
-        else
-        {
-#ifdef KILL_STARTUP_LOGS
-            SPIFFS.remove("/00-00-00.log");
-            SPIFFS.remove("/00-00-1970.log");
-            SPIFFS.remove("/01-01-1970.log");
-            SPIFFS.remove("/01-01-70.log");
-#endif
-            Serial.printf_P(PSTR("SPIFFS started\n"));
-        }
-#endif
 
-        Serial.printf_P(PSTR("***Logger Started, tarets = %X, level = %d\n"), _targets, _level);
-#ifdef TASK_NAME        
+        Serial.printf_P(PSTR("***Logger Started, targets = %X, level = %d\n"), _targets, _level);
+#ifdef TASK_NAME
         Serial.printf_P(PSTR("***Task names ON\n"));
 #endif
-#ifdef ASYNC_LOG        
+#ifdef ASYNC_LOG
         Serial.printf_P(PSTR("***Async log ON\n"));
-#endif
-
-#if !defined (__AVR_ATtiny85__) && !defined(NO_SD)
-        if (initSd)
-        {
-#ifdef SDFAT
-            _sd = SD.begin(SdSpiConfig(_pinCs, DEDICATED_SPI, SD_SCK_MHZ(16)));
-#else
-#ifdef SD_HALF_SPEED
-            _sd = SD.begin(_pinCs, SPI, 4000000);
-#else
-            _sd = SD.begin(_pinCs);
-#endif            
-#endif
-        }
-        if (_sd)
-            Serial.printf_P(PSTR("***SD card initialized\n"));
-        else
-            Serial.printf_P(PSTR("!!!SD card failed or not present\n"));
 #endif
         if (_level == LvlNone)
             return;
         if (_targets & SerialPort)
             Serial.printf_P(PSTR("***Logging to COM port ON\n"));
-
-        if (_targets & SdCard)
-        {
-#if !defined (__AVR_ATtiny85__) && !defined(NO_SD)
-            if (_sd)
-                Serial.printf_P(PSTR("***Logging to SD card ON\n"));
-            else
-            {
-                Serial.printf_P(PSTR("!!!Logging to SD card OFF due to card error\n"));
-                _targets &= ~SdCard;
-            }
-#else
-            Serial.printf_P(PSTR("Logging to SD unavailable\n"));
-#endif
-        }
-
         if (_targets & Spiffs)
-        {
-#if !defined(ESP8266) && !defined(ESP32)
-            Serial.printf_P(PSTR("!!!Logging to SPIFFS unavailable\n"));
-            _targets &= ~Spiffs;
-#else
-            Serial.printf_P(PSTR("***Logging to SPIFFS card ON\n"));
-#endif
-        }
+            Serial.printf_P(PSTR("***Logging to filesystem ON\n"));
 #ifdef ASYNC_LOG
         RtosTask::Setup("LOG", CORE_LOG, 1);
 #endif
     }
 
-    // DEPRECATED: Use TryLockFsSemaphore() instead. Will be removed in future versions.
-    // void LockFsSemaphore()
-    // {
-    // #ifdef ESP32
-    //     xSemaphoreTake(_fsSemaphore, portMAX_DELAY);
-    // #endif
-    // }
-
-    // Try to acquire FS semaphore with a fixed timeout.
-    // Returns true if acquired, false if timed out.
+    // Try to acquire the FS semaphore with a fixed timeout (ESP32 only).
+    // Returns true if acquired, false if timed out. No-op (true) on ESP8266.
     bool TryLockFsSemaphore()
     {
 #ifdef ESP32
@@ -260,51 +188,19 @@ public:
     uint16_t GetErrorNo() { return _errors; }
     void ResetErrorNo() { _errors = 0; }
 
-    void SetDateTimeProvider(DateTimeProvider *dt)
-    {
-        _dt = dt;
-    }
-
-    bool SdCardAvailable()
-    {
-#if !defined (__AVR_ATtiny85__) && !defined(NO_SD)
-        return _sd;
-#else
-        return false;
-#endif        
-    }
-
-    bool FileExists(const char *name)
-    {
-#if !defined (__AVR_ATtiny85__) && !defined(NO_SD)
-        return SD.exists(name);
-#else
-        return false;
-#endif
-    }
-
-
-#ifdef LOG_CLEARING_ENABLED
     bool KeepFile(const char *name, int d, int m, int y, int days)
     {
-        // Keep "startup" logs
-#ifdef AVR
-        if (strstr(name, "00-00-00.LOG") || strstr(name, "00-00-70.LOG") || strstr(name, "01-01-70.LOG") || strstr(name, "01-01-1970.LOG"))
-#else
-        if (strstr(name, "00-00-00.log") || strstr(name, "00-00-70.log") || strstr(name, "01-01-70.log") || strstr(name, "01-01-1970.log"))
-#endif
+        // Keep "startup" (dateless / no-NTP) logs.
+        if (strstr(name, "00-00-00.log") || strstr(name, "00-00-70.log") ||
+            strstr(name, "01-01-70.log") || strstr(name, "01-01-1970.log"))
             return true;
         char fn[15];
         for (int i = 0; i < days; i++)
         {
-#ifdef AVR
-            sprintf_P(fn, PSTR("%02d-%02d-%02d.LOG"), m, d, y);
-#else
             sprintf_P(fn, PSTR("%02d-%02d-%02d.log"), m, d, y);
-#endif
             if (strstr(name, fn)) // Keep
                 return true;
-            // Substract day
+            // Subtract a day
             if (--d == 0)
             {
                 if (--m == 0)
@@ -326,24 +222,18 @@ public:
     // Reset a single log file if it grew beyond maxBytes (size-based cleaning).
     void CapLogFile(const char *pathWithSlash, uint32_t maxBytes)
     {
-#if defined(ESP8266) || defined(ESP32)
-#ifdef LFS
-        fs::FS &lfs = LittleFS;
-#else
-        fs::FS &lfs = SPIFFS;
-#endif
-        if (!lfs.exists(pathWithSlash))
+        fs::FS &fs = LIONLOG_FS;
+        if (!fs.exists(pathWithSlash))
             return;
-        File f = lfs.open(pathWithSlash, "r");
+        File f = fs.open(pathWithSlash, "r");
         if (!f)
             return;
         size_t sz = f.size();
         f.close();
         if (sz <= maxBytes)
             return;
-        lfs.remove(pathWithSlash); // next log entry recreates the file fresh
+        fs.remove(pathWithSlash); // next log entry recreates the file fresh
         Log_P(LvlInfo, PSTR("Capped log %s (was %lu > %lu bytes)"), pathWithSlash, (unsigned long)sz, (unsigned long)maxBytes);
-#endif
     }
 
     // Size-cap the "dateless" logs only. Dated logs are rotated by ClearOldLogs;
@@ -351,35 +241,22 @@ public:
     // unbounded (e.g. when there's no NTP time, or in offline/guest mode).
     void CapDatelessLogIfNeeded(uint32_t maxBytes)
     {
-#if defined(ESP8266) || defined(ESP32)
         static const char *const datelessLogs[] = {
             "/01-01-70.log", "/00-00-00.log", "/00-00-70.log", "/01-01-1970.log"};
         for (unsigned i = 0; i < sizeof(datelessLogs) / sizeof(datelessLogs[0]); i++)
             CapLogFile(datelessLogs[i], maxBytes);
-#endif
     }
 
-    // Free bytes on the active filesystem (SPIFFS or LittleFS, ESP8266 or ESP32).
-    // Returns SIZE_MAX when the FS API is unavailable, so callers treat it as "plenty".
+    // Free bytes on the active filesystem.
     size_t FreeSpaceBytes()
     {
 #if defined(ESP8266)
-#ifdef LFS
-        fs::FS &lfs = LittleFS;
-#else
-        fs::FS &lfs = SPIFFS;
-#endif
+        fs::FS &fs = LIONLOG_FS;
         FSInfo fs_info;
-        lfs.info(fs_info);
+        fs.info(fs_info);
         return fs_info.totalBytes - fs_info.usedBytes;
-#elif defined(ESP32)
-#ifdef LFS
-        return LittleFS.totalBytes() - LittleFS.usedBytes();
-#else
-        return SPIFFS.totalBytes() - SPIFFS.usedBytes();
-#endif
-#else
-        return (size_t)-1;
+#else // ESP32
+        return LIONLOG_FS.totalBytes() - LIONLOG_FS.usedBytes();
 #endif
     }
 
@@ -388,8 +265,8 @@ public:
     bool IsLowSpace() const { return _lowSpace; }
 
     // Check free space; if below lowThreshold, log a warning, set the low-space
-    // flag, and delete oldest log files until targetFree is reached (or none left).
-    // Returns true when free space is OK (>= lowThreshold) after this call.
+    // flag, and (with FS_LOW_SPACE_AUTOCLEAN) delete oldest logs until targetFree
+    // is reached. Returns true when free space is OK (>= lowThreshold) afterwards.
     bool EnsureFreeSpace(uint32_t lowThreshold, uint32_t targetFree)
     {
         size_t free = FreeSpaceBytes();
@@ -426,16 +303,12 @@ public:
         return !_lowSpace;
     }
 
-    // Delete the single oldest dated *.log file if free space is below freeSpaceNeeded.
-    // Returns true if a file was deleted, false otherwise (enough space, or none found).
+    // Delete the single oldest dated *.log file if free space is below
+    // freeSpaceNeeded. Returns true if a file was deleted. ESP8266 only
+    // (uses the Dir API); a no-op returning false on ESP32.
     bool ClearOldestLogIfNeeded(uint32_t freeSpaceNeeded)
     {
 #if defined(ESP8266)
-#ifdef LFS
-        fs::FS &lfs = LittleFS;
-#else
-        fs::FS &lfs = SPIFFS;
-#endif
         if (FreeSpaceBytes() >= freeSpaceNeeded)
         {
             Log_P(LvlInfo, PSTR("Have enough space on FS: >= %lu"), (unsigned long)freeSpaceNeeded);
@@ -444,7 +317,7 @@ public:
         Log_P(LvlInfo, PSTR("Little space on FS: < %lu, deleting oldest log file"), (unsigned long)freeSpaceNeeded);
         // Never delete the log we are currently writing (today's file).
         String currentLog(GetLogFileName(true));
-        Dir dir = lfs.openDir("/");
+        Dir dir = LIONLOG_FS.openDir("/");
         int om = 13, od = 32, oy = 100;
         while (dir.next())
         {
@@ -453,7 +326,7 @@ public:
                 continue; // Not log
             if (dir.fileName() == currentLog)
                 continue; // Skip today's / active log file
-            int m,d,y;
+            int m, d, y;
             sscanf(dir.fileName().c_str(), "/%02d-%02d-%02d", &m, &d, &y);
             if (y > oy)
                 continue;
@@ -461,7 +334,9 @@ public:
                 continue;
             if (y == oy && m == om && d > od)
                 continue;
-            od = d; om = m; oy = y;
+            od = d;
+            om = m;
+            oy = y;
         }
         if (oy == 100) // Ups
         {
@@ -475,99 +350,35 @@ public:
             Log_P(LvlWarning, PSTR("Oldest log is today's (%s), keeping it"), fn);
             return false;
         }
-        bool ok = lfs.remove(fn);
+        bool ok = LIONLOG_FS.remove(fn);
         Log_P(LvlInfo, PSTR("Deleted %s: %d"), fn, ok);
         return ok;
 #else
+        (void)freeSpaceNeeded;
         return false;
 #endif
     }
 
-    // Clear old logs
-    void ClearOldLogs(int days = 7, bool sd = true, bool spiffs = true)
+    // Delete dated logs older than `days`.
+    void ClearOldLogs(int days = 7)
     {
-        if (!(_targets & Spiffs) && !(_targets & SdCard))
+        if (!(_targets & Spiffs))
         {
             Log_P(LvlInfo, PSTR("Not clearing old logs as logging to FS disabled"));
             return;
         }
 
-        int d, m, y;
-        if (!_dt)
-        {
-#if defined(ESP8266) || defined(ESP32)
-            time_t now;
-            time(&now);
-            struct tm *tm = localtime(&now);
-            d = tm->tm_mday;
-            m = tm->tm_mon+1;
-            y = tm->tm_year-100;
-#else
-            return;
-#endif
-        }
-        else
-        {
-            m = _dt->Month;
-            d = _dt->Day;
-            y = _dt->Year >= 2000? _dt->Year-2000:_dt->Year;
-        }
-        
-        Log_P(LvlInfo, PSTR("Deleting %d days old logs..."), days);
-#ifndef NO_SD
-        if (sd)
-        {
-            int count = 0;
-            Array<String *> toDel;
-#ifdef AVR
-            File root = SD.open("/");
-            File file;
-            while (file = root.openNextFile())
-            {
-                char *p = strstr(file.name(), ".LOG");
-                ++count;
-                if (p)
-                {
-                    if (!KeepFile(file.name(), d, m, y, days))
-                        toDel += new String(file.name());
-                }
-                file.close();
-                //Serial.println(count); // DEBUG
-                if (toDel.Length() >= 50) // Limited resources, kill 50 files max at once
-                    break;
-            }
-            root.close();
-#else            
-            MySdFile root = SD.open("/", SD_FILE_READ);
-            MySdFile file;
-            while (file = root.openNextFile())
-            {
-                char *p = strstr(file.name(), ".log");
-                ++count;
-                if (!p)
-                    continue; // Not log
-                if (!KeepFile(file.name(), d, m, y, days))
-                    toDel += new String(file.name());
-                file.close();
-            }
-            root.close();
-#endif
-            Log_P(LvlInfo, PSTR("Listed %d files, %d will be deleted"), count, toDel.Length());
-            for (int i = 0; i < toDel.Length(); i++)
-            {
-                Log_P(LvlInfo, PSTR("Deleting SD log %s"), toDel[i]->c_str());
-                SD.remove(toDel[i]->c_str());
-                delete toDel[i];
-            }
-        }
-#endif
+        time_t now;
+        time(&now);
+        struct tm *tm = localtime(&now);
+        int d = tm->tm_mday;
+        int m = tm->tm_mon + 1;
+        int y = tm->tm_year - 100;
 
-#if defined(ESP8266) 
-#ifdef LFS
-        Dir dir = LittleFS.openDir("/");
-#else
-        Dir dir = SPIFFS.openDir("/");
-#endif
+        Log_P(LvlInfo, PSTR("Deleting %d days old logs..."), days);
+
+#if defined(ESP8266)
+        Dir dir = LIONLOG_FS.openDir("/");
         Array<String *> toDel;
         int count = 0;
         while (dir.next())
@@ -583,18 +394,15 @@ public:
         for (int i = 0; i < toDel.Length(); i++)
         {
             Log_P(LvlInfo, PSTR("Deleting FS log %s"), toDel[i]->c_str());
-#ifdef LFS
-            LittleFS.remove(toDel[i]->c_str());
-#else
-            SPIFFS.remove(toDel[i]->c_str());
-#endif
+            LIONLOG_FS.remove(toDel[i]->c_str());
             delete toDel[i];
         }
 #endif
 
 #if defined(ESP32)
-        // Note: Must use ASYNC_LOG - Log_P() would try to acquire _fsSemaphore
-        // from the log task while we hold it here, causing deadlock.
+        // Must use ASYNC_LOG: a synchronous Log_P() here would try to re-acquire
+        // _fsSemaphore from the same context that holds it, causing a deadlock
+        // (observed in testing). So we hold the semaphore and write via Serial.
 #ifndef ASYNC_LOG
 #error ClearOldLogs on ESP32 requires ASYNC_LOG
 #endif
@@ -604,11 +412,7 @@ public:
         }
         else
         {
-#ifdef LFS
-            File dir = LittleFS.open("/");
-#else
-            File dir = SPIFFS.open("/");
-#endif
+            File dir = LIONLOG_FS.open("/");
             Array<String *> toDel;
             int count = 0;
             File file;
@@ -621,56 +425,19 @@ public:
                 if (!KeepFile(file.name(), d, m, y, days))
                     toDel += new String(String("/") + file.name());
             }
-            // Use Serial directly while holding semaphore (Log_P would deadlock in ASYNC mode)
+            // Use Serial directly while holding the semaphore (Log_P would deadlock).
             Serial.printf_P(PSTR("Listed %d files, %d will be deleted\n"), count, toDel.Length());
             for (int i = 0; i < toDel.Length(); i++)
             {
                 Serial.printf_P(PSTR("Deleting FS log %s\n"), toDel[i]->c_str());
-#ifdef LFS
-                LittleFS.remove(toDel[i]->c_str());
-#else
-                SPIFFS.remove(toDel[i]->c_str());
-#endif
+                LIONLOG_FS.remove(toDel[i]->c_str());
                 delete toDel[i];
             }
             UnlockFsSemaphore();
         }
 #endif
     }
-#endif
 
-    void CopyTodayLogToSerial()
-    {
-#if !defined (__AVR_ATtiny85__) && !defined(NO_SD)
-        CopyFile2Serial(GetLogFileName());
-#endif
-    }
-
-    void CopyFile2Serial(const char *name)
-    {
-#if !defined (__AVR_ATtiny85__) && !defined(NO_SD)
-#ifdef AVR
-        MySdFile dataFile = SD.open(name, FILE_READ);
-#else            
-        MySdFile dataFile = SD.open(name, SD_FILE_READ);
-#endif
-
-        if (dataFile) 
-        {
-            Serial.print(F("========================> "));
-            Serial.println(name);
-            while (dataFile.available()) 
-                Serial.write(dataFile.read());
-            dataFile.close();
-            Serial.println(F("========================> END"));
-        }        
-        else 
-        {
-            Serial.print(F("Can't open "));
-            Serial.println(name);
-        }
-#endif
-    }
 #ifdef ASYNC_LOG
     void Add2Write(String *str)
     {
@@ -690,8 +457,8 @@ public:
             _2Write.Push(str);
             if (_2Write.Count() > _maxQueueSize)
             {
-                 _maxQueueSize = _2Write.Count();
-                 Serial.printf("*!* New max log queue count: %d\n", _maxQueueSize);
+                _maxQueueSize = _2Write.Count();
+                Serial.printf("*!* New max log queue count: %d\n", _maxQueueSize);
             }
             TaskNotify();
         }
@@ -700,9 +467,6 @@ public:
 
     virtual void TaskBody()
     {
-#ifdef DETAILED_ASYNC_STATS
-        uint32_t start = millis();
-#endif
         int cnt = 0;
         bool filesOpened = false;
 
@@ -739,14 +503,8 @@ public:
 
             if (!filesOpened)
             {
-#ifdef DETAILED_ASYNC_STATS
-                uint32_t prepstart = millis();
-#endif
                 PrepareLogEntry();
                 filesOpened = true;
-#ifdef DETAILED_ASYNC_STATS
-                uint32_t prep = millis() - prepstart;
-#endif
             }
 
             Write2Log(str->c_str());
@@ -755,255 +513,183 @@ public:
         }
 
         if (filesOpened)
-        {
-#ifdef DETAILED_ASYNC_STATS
-            uint32_t finishstart = millis();
-#endif
             FinishLogEntry(false);
-#ifdef DETAILED_ASYNC_STATS
-            uint32_t finish = millis() - finishstart;
-#endif
-        }
         UnlockFsSemaphore();
-#ifdef DETAILED_ASYNC_STATS
-        uint32_t end = millis();
-        Serial.printf("Flushed %d log entries. Timing: prep = %lu, write = %lu, end = %lu, total = %lu ms\n",
-            cnt, prep, end-start-prep-finish, finish, end-start);
-#endif
     }
 #endif
 
-    virtual void Log_P(Level level, const char* format, ...)
+    virtual void Log_P(Level level, const char *format, ...)
     {
         if (_level > level)
             return;
-#ifdef ESP32
-        String* logEntry = new String();
-        if (!logEntry->reserve(GLOBAL_CHAR_BUFFER_SIZE)) {
-            delete logEntry;
-            return; 
-        }
-        char* buffer = (char*)logEntry->c_str();
-#else
-        char *buffer = GlobalCharBuffer;
-#endif
 
-#ifndef ASYNC_LOG
-        PrepareLogEntry();
-#else        
-#endif
-        PrepareTimestamp(level, buffer);
-        int prefixSize = strlen(buffer);
+        // Format the timestamp prefix into a small stack buffer, then measure
+        // the message body (vsnprintf with a NULL/0 buffer returns the length it
+        // would write) so the line can be sized exactly.
+        char small[LIONLOG_SMALL_BUFFER];
+        PrepareTimestamp(level, small);
+        int prefixLen = strlen(small);
 
         va_list ap;
         va_start(ap, format);
-        vsnprintf_P(buffer + prefixSize, GLOBAL_CHAR_BUFFER_SIZE - prefixSize - 2, format, ap);
+        int bodyLen = vsnprintf_P(NULL, 0, format, ap);
         va_end(ap);
+        if (bodyLen < 0)
+            bodyLen = 0;
+        int total = prefixLen + bodyLen + 1; // including the terminating null
 
-#ifdef ESP32
-        // ХАК: заставляем String "увидеть" записанные в неё байты.
-        // Просто переприсваиваем её содержимое самой себе из буфера c_str.
-        // Поскольку reserve() уже сделан, лишней аллокации не будет.
-        *logEntry = buffer; 
-#endif
-
-#ifndef ASYNC_LOG
-        Write2Log(buffer);
-        FinishLogEntry();
-#ifdef ESP32
-        delete logEntry;
-#endif
-#else
+#ifdef ASYNC_LOG
+        // ESP32 async: own the line in a heap String so it can be queued.
+        String *logEntry = new String();
+        if (!logEntry->reserve(total + 1)) // +1 for the trailing '\n'
+        {
+            delete logEntry;
+            return;
+        }
+        char *buffer = (char *)logEntry->c_str();
+        memcpy(buffer, small, prefixLen);
+        va_start(ap, format);
+        vsnprintf_P(buffer + prefixLen, bodyLen + 1, format, ap);
+        va_end(ap);
+        *logEntry = buffer; // resync the String length to the written bytes
         *logEntry += "\n";
         Add2Write(logEntry);
+#else
+        // Sync: use the small stack buffer for typical lines; for longer ones
+        // fall back to an exact-size heap buffer freed right away (so it churns
+        // a same-sized block at worst, not lasting fragmentation).
+        PrepareLogEntry();
+        char *buffer = small;
+        char *heap = NULL;
+        if (total > (int)sizeof(small))
+        {
+            heap = (char *)malloc(total);
+            if (heap)
+            {
+                memcpy(heap, small, prefixLen);
+                buffer = heap;
+            }
+            // else: malloc failed — keep `small`; the message will be truncated.
+        }
+        int cap = (buffer == small ? (int)sizeof(small) : total);
+        va_start(ap, format);
+        vsnprintf_P(buffer + prefixLen, cap - prefixLen, format, ap);
+        va_end(ap);
+        Write2Log(buffer);
+        FinishLogEntry();
+        if (heap)
+            free(heap);
 #endif
     }
-    virtual void Log(Level level, const char* data)
+
+    virtual void Log(Level level, const char *data)
     {
         if (_level > level)
             return;
-#ifdef ESP32
-        char buffer[GLOBAL_CHAR_BUFFER_SIZE];
-#else
-        char *buffer = GlobalCharBuffer;
-#endif
+        char prefix[LIONLOG_SMALL_BUFFER];
+        PrepareTimestamp(level, prefix);
 
 #ifndef ASYNC_LOG
+        // No concatenation: write the prefix and the caller's data directly.
         PrepareLogEntry();
-        PrepareTimestamp(level, buffer);
-        Write2Log(buffer);
+        Write2Log(prefix);
         Write2Log(data);
         FinishLogEntry();
 #else
-        PrepareTimestamp(level, buffer);
-        auto str = new String(buffer);
+        auto str = new String();
+        if (!str->reserve(strlen(prefix) + strlen(data) + 2)) // +2: '\n' and null
+        {
+            delete str;
+            return;
+        }
+        *str = prefix;
         *str += data;
         *str += '\n';
         Add2Write(str);
 #endif
     }
-    
+
     const char *GetLogFileName(bool includeSlash = false)
     {
         char *p = _fileName;
         if (includeSlash)
             *(p++) = '/';
-        if (_dt)
-            snprintf_P(p, sizeof(_fileName)-1, PSTR("%02d-%02d-%02d.log"), _dt->Month, _dt->Day, _dt->Year >= 2000? _dt->Year-2000:_dt->Year);
-        else
-        {
-#if defined(ESP8266) || defined(ESP32)
-            struct tm *timeinfo;
-            time_t now;
-            time(&now);
-            timeinfo = localtime(&now);
-            snprintf_P(p, sizeof(_fileName)-1, PSTR("%02d-%02d-%02d.log"), timeinfo->tm_mon+1, timeinfo->tm_mday, timeinfo->tm_year>100?timeinfo->tm_year-100:timeinfo->tm_year);
-#else
-            strcpy_P(p, PSTR("log.txt"));
-#endif
-        }
+        struct tm *timeinfo;
+        time_t now;
+        time(&now);
+        timeinfo = localtime(&now);
+        snprintf_P(p, sizeof(_fileName) - 1, PSTR("%02d-%02d-%02d.log"), timeinfo->tm_mon + 1, timeinfo->tm_mday, timeinfo->tm_year > 100 ? timeinfo->tm_year - 100 : timeinfo->tm_year);
         return _fileName;
     }
 
 private:
     void PrepareLogEntry()
     {
-#if !defined (__AVR_ATtiny85__) && !defined(NO_SD)
-        if (_targets & SdCard)
-        {
-#ifdef AVR
-            _logFile = SD.open(GetLogFileName(), FILE_WRITE);
-#else            
-            _logFile = SD.open(GetLogFileName(), SD_FILE_WRITE);
-#endif
-            if (!_logFile)
-            {
-                Serial.print(F("Can't open "));
-                Serial.println(GetLogFileName());
-                _sd = false;
-            }
-            else
-                _sd = true;
-
-        }
-#endif
-#if defined(ESP8266) || defined(ESP32)
         if (_targets & Spiffs)
         {
-#ifdef LFS
-            _logFileSpiffs = LittleFS.open(GetLogFileName(true), "a");
+            _logFileSpiffs = LIONLOG_FS.open(GetLogFileName(true), "a");
             if (!_logFileSpiffs)
             {
                 ++_errors;
-                Serial.print(F("Can't open (LFS) "));
+                Serial.print(F("Can't open "));
                 Serial.println(GetLogFileName());
             }
-#else
-            _logFileSpiffs = SPIFFS.open(GetLogFileName(true), "a");
-            if (!_logFileSpiffs)
-            {
-                ++_errors;
-                Serial.print(F("Can't open (SPIFFS) "));
-                Serial.println(GetLogFileName());
-            }
-#endif
         }
-#endif
     }
+
     char LevelLetter(Level level)
     {
         switch (level)
         {
-            case LvlDebug:
-                return 'D';
-            case LvlInfo:
-                return 'I';
-            case LvlWarning:
-                return 'W';
-            case LvlError:
-                return 'E';
-            default:
-                return 'F';
+        case LvlDebug:
+            return 'D';
+        case LvlInfo:
+            return 'I';
+        case LvlWarning:
+            return 'W';
+        case LvlError:
+            return 'E';
+        default:
+            return 'F';
         }
     }
 
     void PrepareTimestamp(Level level, char *buffer)
     {
         char chLvl = LevelLetter(level);
-        if (_dt)
-        {
-            _dt->UpdateFromDevice();
-            sprintf_P(buffer, PSTR("%c %s "), chLvl, _dt->ToString());
-        }
-        else // Get timestamp from ticks
-        {
-#if defined(ESP8266) || defined(ESP32)
-            struct tm *timeinfo;
-            time_t now = time(NULL);
-            timeinfo = localtime(&now);
-            sprintf_P(buffer, PSTR("%c %02d:%02d:%02d "), chLvl, timeinfo->tm_hour, timeinfo->tm_min, timeinfo->tm_sec);
-#else
-            uint32_t now = millis()/1000ul;
-            sprintf_P(buffer, PSTR("%c %02lu:%02lu:%02lu "), chLvl, now/3600, (now%3600)/60, now%60);
-#endif
+        struct tm *timeinfo;
+        time_t now = time(NULL);
+        timeinfo = localtime(&now);
+        sprintf_P(buffer, PSTR("%c %02d:%02d:%02d "), chLvl, timeinfo->tm_hour, timeinfo->tm_min, timeinfo->tm_sec);
 #ifdef TASK_NAME
-            auto h = xTaskGetCurrentTaskHandle();
-#ifdef TASK_NAME_LIMIT            
-            sprintf_P(buffer+strlen(buffer), PSTR("%.*s-%d "), TASK_NAME_LIMIT, pcTaskGetTaskName(h), xPortGetCoreID());
+        auto h = xTaskGetCurrentTaskHandle();
+#ifdef TASK_NAME_LIMIT
+        sprintf_P(buffer + strlen(buffer), PSTR("%.*s-%d "), TASK_NAME_LIMIT, pcTaskGetTaskName(h), xPortGetCoreID());
 #else
-            sprintf_P(buffer+strlen(buffer), PSTR("%s-%d "), pcTaskGetTaskName(h), xPortGetCoreID());
-#endif            
+        sprintf_P(buffer + strlen(buffer), PSTR("%s-%d "), pcTaskGetTaskName(h), xPortGetCoreID());
 #endif
-        }
+#endif
     }
+
     void Write2Log(const char *str)
     {
         if (_targets & SerialPort)
             Serial.print(str);
-#if !defined (__AVR_ATtiny85__) && !defined(NO_SD)
-        if (_targets & SdCard)
-            _logFile.print(str);
-#endif
-#if defined(ESP8266) || defined(ESP32)
         if (_targets & Spiffs)
             _logFileSpiffs.print(str);
-#endif
     }
-    void Write2Log(char c)
-    {
-        if (_targets & SerialPort)
-            Serial.print(c);
-#if !defined (__AVR_ATtiny85__) && !defined(NO_SD)
-        if (_targets & SdCard)
-            _logFile.print(c);
-#endif
-#if defined(ESP8266) || defined(ESP32)
-        if (_targets & Spiffs)
-            _logFileSpiffs.print(c);
-#endif
-    }
+
     void FinishLogEntry(bool cr = true)
     {
-#if !defined (__AVR_ATtiny85__) && !defined(NO_SD)
-        if (_targets & SdCard)
-        {
-            if (cr)
-                _logFile.println();
-            _logFile.close();
-        }
-#endif
-#if defined(ESP8266) || defined(ESP32)
         if (_targets & Spiffs)
         {
             if (cr)
                 _logFileSpiffs.println();
             _logFileSpiffs.close();
         }
-#endif
         if (cr)
             Serial.println();
     }
 };
 
 extern MyLogger Logger;
-

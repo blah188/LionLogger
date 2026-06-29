@@ -16,8 +16,7 @@ public:
     enum LogTarget
     {
         SerialPort = 1,
-        SdCard = 2,
-        Spiffs = 4
+        Spiffs = 2
     };
 
 
