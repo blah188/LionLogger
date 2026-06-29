@@ -1,0 +1,44 @@
+#######################################
+# Syntax Coloring Map for LionLogger
+#######################################
+
+#######################################
+# Datatypes (KEYWORD1)
+#######################################
+
+MyLogger	KEYWORD1
+ILogger	KEYWORD1
+
+#######################################
+# Methods and Functions (KEYWORD2)
+#######################################
+
+Setup	KEYWORD2
+Log	KEYWORD2
+Log_P	KEYWORD2
+ClearOldLogs	KEYWORD2
+ClearOldestLogIfNeeded	KEYWORD2
+EnsureFreeSpace	KEYWORD2
+FreeSpaceBytes	KEYWORD2
+IsLowSpace	KEYWORD2
+CapLogFile	KEYWORD2
+CapDatelessLogIfNeeded	KEYWORD2
+KeepFile	KEYWORD2
+GetLogFileName	KEYWORD2
+GetErrorNo	KEYWORD2
+ResetErrorNo	KEYWORD2
+TryLockFsSemaphore	KEYWORD2
+UnlockFsSemaphore	KEYWORD2
+
+#######################################
+# Constants (LITERAL1)
+#######################################
+
+LvlDebug	LITERAL1
+LvlInfo	LITERAL1
+LvlWarning	LITERAL1
+LvlError	LITERAL1
+LvlFatal	LITERAL1
+LvlNone	LITERAL1
+SerialPort	LITERAL1
+Spiffs	LITERAL1
