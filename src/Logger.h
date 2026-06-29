@@ -25,6 +25,9 @@
 //   MAX_LOG_ENTRIES_NUMBER — async queue cap (default 16); CORE_LOG — task core.
 //   FS_LOW_SPACE_AUTOCLEAN / MAX_LOG_BYTES — auto-clean policy for EnsureFreeSpace.
 //   KILL_STARTUP_LOGS      — delete dateless "no-NTP" logs on boot.
+//   NO_LOG_CLEARING        — compile out all log rotation/cleanup (ClearOldLogs,
+//                            EnsureFreeSpace, ...). Lets ESP32 build without
+//                            ASYNC_LOG (see the clearing note below).
 //   LIONLOG_SMALL_BUFFER   — stack buffer for short lines (default 96); longer
 //                            lines use a temporary exact-size heap allocation.
 //
@@ -82,8 +85,17 @@
 #define LIONLOG_SMALL_BUFFER 96
 #endif
 
-// Log rotation / cleanup helpers (ClearOldLogs, EnsureFreeSpace, ...) use Array.
-#include <Array.h>
+// Log rotation / cleanup (ClearOldLogs, EnsureFreeSpace, ...) is on by default.
+// Define NO_LOG_CLEARING to compile it out — saves flash, and lets an ESP32
+// build without ASYNC_LOG compile (clearing on ESP32 requires ASYNC_LOG; see
+// the #error in ClearOldLogs). FreeSpaceBytes()/IsLowSpace() stay available.
+#ifndef NO_LOG_CLEARING
+#define LOG_CLEARING_ENABLED
+#endif
+
+#ifdef LOG_CLEARING_ENABLED
+#include <Array.h> // the cleanup helpers collect victims in an Array
+#endif
 
 #include "ILogger.h"
 
@@ -109,11 +121,14 @@ private:
 #endif
 
 public:
-    MyLogger(byte targets = SerialPort, Level level = LvlDebug)
+    // `pinCs` is a legacy/ignored parameter (was the SD chip-select pin); kept
+    // so existing `MyLogger(targets, level, pin)` call sites still compile.
+    MyLogger(byte targets = SerialPort, Level level = LvlDebug, int pinCs = -1)
 #ifdef ASYNC_LOG
     : RtosTask(true)
 #endif
     {
+        (void)pinCs;
         _targets = targets;
         _level = level;
         _fileName[sizeof(_fileName) - 1] = 0;
@@ -131,8 +146,11 @@ public:
     MyLogger(const MyLogger &) = delete;
     MyLogger &operator=(const MyLogger &) = delete;
 
-    void Setup()
+    // `initSd` is a legacy/ignored parameter (there is no SD anymore); kept so
+    // existing `Setup(false)` call sites still compile.
+    void Setup(bool initSd = true)
     {
+        (void)initSd;
 #if defined(ESP32) && defined(LFS)
         if (!LittleFS.begin(true)) // format on failed mount (ESP32 only)
 #else
@@ -188,6 +206,7 @@ public:
     uint16_t GetErrorNo() { return _errors; }
     void ResetErrorNo() { _errors = 0; }
 
+#ifdef LOG_CLEARING_ENABLED
     bool KeepFile(const char *name, int d, int m, int y, int days)
     {
         // Keep "startup" (dateless / no-NTP) logs.
@@ -246,6 +265,7 @@ public:
         for (unsigned i = 0; i < sizeof(datelessLogs) / sizeof(datelessLogs[0]); i++)
             CapLogFile(datelessLogs[i], maxBytes);
     }
+#endif // LOG_CLEARING_ENABLED
 
     // Free bytes on the active filesystem.
     size_t FreeSpaceBytes()
@@ -264,6 +284,7 @@ public:
     // (e.g. from a status LED) without touching the filesystem.
     bool IsLowSpace() const { return _lowSpace; }
 
+#ifdef LOG_CLEARING_ENABLED
     // Check free space; if below lowThreshold, log a warning, set the low-space
     // flag, and (with FS_LOW_SPACE_AUTOCLEAN) delete oldest logs until targetFree
     // is reached. Returns true when free space is OK (>= lowThreshold) afterwards.
@@ -447,6 +468,7 @@ public:
         if (spiffs)
             ClearOldLogs(days);
     }
+#endif // LOG_CLEARING_ENABLED
 
 #ifdef ASYNC_LOG
     void Add2Write(String *str)
