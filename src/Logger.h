@@ -438,6 +438,16 @@ public:
 #endif
     }
 
+    // Legacy-compatible overload: the old API was ClearOldLogs(days, sd, spiffs).
+    // SD is no longer supported, so `sd` is ignored; `spiffs` still gates the
+    // (only) filesystem cleanup.
+    void ClearOldLogs(int days, bool sd, bool spiffs)
+    {
+        (void)sd;
+        if (spiffs)
+            ClearOldLogs(days);
+    }
+
 #ifdef ASYNC_LOG
     void Add2Write(String *str)
     {
