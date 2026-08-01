@@ -427,6 +427,7 @@ public:
 #ifndef ASYNC_LOG
 #error ClearOldLogs on ESP32 requires ASYNC_LOG
 #endif
+        size_t nDeleted = 0;
         if (!TryLockFsSemaphore())
         {
             Serial.println(F("!!!Logger: FS semaphore lock timeout in ClearOldLogs, skipping FS cleanup"));
@@ -447,6 +448,7 @@ public:
                     toDel += new String(String("/") + file.name());
             }
             // Use Serial directly while holding the semaphore (Log_P would deadlock).
+            nDeleted = toDel.Length();
             Serial.printf_P(PSTR("Listed %d files, %d will be deleted\n"), count, toDel.Length());
             for (int i = 0; i < toDel.Length(); i++)
             {
@@ -456,6 +458,7 @@ public:
             }
             UnlockFsSemaphore();
         }
+        Log_P(LvlDebug, PSTR("ClearOldLogs finished, deleted %u"), (unsigned)nDeleted);
 #endif
     }
 

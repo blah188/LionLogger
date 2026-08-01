@@ -3,6 +3,13 @@
 All notable changes to LionLogger are documented here.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.0.1] - 2026-08-01
+
+### Added
+- `ClearOldLogs` logs a `ClearOldLogs finished, deleted N` breadcrumb after
+  releasing the filesystem semaphore, so old-log cleanup is visible in field
+  logs (helps distinguish a scheduled cleanup from a reboot).
+
 ## [1.0.0] - 2026-06-29
 
 First public release. Derived from an in-tree logger and modernised for
