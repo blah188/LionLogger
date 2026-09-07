@@ -18,23 +18,33 @@
 //
 // Compile-time configuration (define before including, e.g. via build_flags):
 //   LFS                    — use LittleFS instead of the default SPIFFS.
-//   ASYNC_LOG  (ESP32)     — offload filesystem writes to a FreeRTOS task.
-//                            Strongly recommended on ESP32. Pulls in LionRtosTask.
+//   ASYNC_LOG  (ESP32)     — offload filesystem writes to a FreeRTOS task, which
+//                            is what makes logging from several tasks safe (see
+//                            the warning below). The ESP32 default; leave it out
+//                            only for a single-task firmware. Pulls in LionRtosTask.
 //   TASK_NAME  (ESP32)     — tag each line with the FreeRTOS task name + core.
 //   TASK_NAME_LIMIT        — truncate the task name to N chars.
 //   MAX_LOG_ENTRIES_NUMBER — async queue cap (default 16); CORE_LOG — task core.
 //   FS_LOW_SPACE_AUTOCLEAN / MAX_LOG_BYTES — auto-clean policy for EnsureFreeSpace.
 //   KILL_STARTUP_LOGS      — delete dateless "no-NTP" logs on boot.
 //   NO_LOG_CLEARING        — compile out all log rotation/cleanup (ClearOldLogs,
-//                            EnsureFreeSpace, ...). Lets ESP32 build without
-//                            ASYNC_LOG (see the clearing note below).
+//                            EnsureFreeSpace, ...) to save flash. FreeSpaceBytes()
+//                            and IsLowSpace() stay available either way.
 //   LIONLOG_SMALL_BUFFER   — stack buffer for short lines (default 96); longer
 //                            lines use a temporary exact-size heap allocation.
 //
-// ⚠️ ESP32 + log clearing: ClearOldLogs() / the filesystem sweep REQUIRE
-//    ASYNC_LOG. On ESP32 without ASYNC_LOG this header fails to compile on
-//    purpose (#error): running the sweep synchronously deadlocked on the FS
-//    semaphore in testing. Either enable ASYNC_LOG or don't clear logs on ESP32.
+// ⚠️ ESP32 WITHOUT ASYNC_LOG is allowed ONLY in a firmware that logs from exactly
+//    ONE FreeRTOS task — one for the whole firmware, not "one at a time". There is
+//    no lock that can fix this: synchronous Log_P() opens, writes and closes the
+//    shared member `_logFileSpiffs` in the caller's own context, so a second
+//    logging task closes the File handle out from under the first one. That is
+//    object corruption, not merely interleaved text.
+//    In practice it means a cooperative design: no connector task (NO_WIFI_TASK),
+//    a synchronous web server (async route callbacks arrive in the AsyncTCP task),
+//    and no task of your own that logs. LionWifi turns both of those into #errors.
+//    ASYNC_LOG lifts the restriction completely — Log_P() only queues the line, and
+//    the single writer task owns the file. That is why it is the ESP32 default here.
+//    ESP8266 is single-threaded, so none of this applies to it.
 // =============================================================================
 
 #if !defined(ESP8266) && !defined(ESP32)
@@ -86,9 +96,10 @@
 #endif
 
 // Log rotation / cleanup (ClearOldLogs, EnsureFreeSpace, ...) is on by default.
-// Define NO_LOG_CLEARING to compile it out — saves flash, and lets an ESP32
-// build without ASYNC_LOG compile (clearing on ESP32 requires ASYNC_LOG; see
-// the #error in ClearOldLogs). FreeSpaceBytes()/IsLowSpace() stay available.
+// Define NO_LOG_CLEARING to compile it out — saves flash. FreeSpaceBytes() and
+// IsLowSpace() stay available either way. Works in both logging modes: the sweep
+// keeps the filesystem to itself (see ClearOldLogs) rather than relying on the
+// writer being a separate task.
 #ifndef NO_LOG_CLEARING
 #define LOG_CLEARING_ENABLED
 #endif
@@ -325,8 +336,8 @@ public:
     }
 
     // Delete the single oldest dated *.log file if free space is below
-    // freeSpaceNeeded. Returns true if a file was deleted. ESP8266 only
-    // (uses the Dir API); a no-op returning false on ESP32.
+    // freeSpaceNeeded. Returns true if a file was deleted. EnsureFreeSpace()
+    // calls this in a loop, so one call frees one file.
     bool ClearOldestLogIfNeeded(uint32_t freeSpaceNeeded)
     {
 #if defined(ESP8266)
@@ -374,9 +385,82 @@ public:
         bool ok = LIONLOG_FS.remove(fn);
         Log_P(LvlInfo, PSTR("Deleted %s: %d"), fn, ok);
         return ok;
-#else
-        (void)freeSpaceNeeded;
-        return false;
+#else // ESP32
+        if (FreeSpaceBytes() >= freeSpaceNeeded)
+        {
+            Log_P(LvlInfo, PSTR("Have enough space on FS: >= %lu"), (unsigned long)freeSpaceNeeded);
+            return false;
+        }
+        Log_P(LvlInfo, PSTR("Little space on FS: < %lu, deleting oldest log file"), (unsigned long)freeSpaceNeeded);
+
+        // Never delete the log we are currently writing (today's file). Copy the
+        // name out: GetLogFileName() hands back the shared _fileName buffer.
+        String currentLog(GetLogFileName(true));
+        const char *current = currentLog.c_str() + 1; // drop the leading slash
+
+        // The scan and the delete both run under the FS semaphore, with progress on
+        // Serial only — the same contract as ClearOldLogs, and for the same reasons.
+        if (!TryLockFsSemaphore())
+        {
+            Serial.println(F("!!!Logger: FS semaphore lock timeout in ClearOldestLogIfNeeded, skipping"));
+            return false;
+        }
+
+        char oldest[32];
+        oldest[0] = 0;
+        int om = 13, od = 32, oy = 100;
+        File dir = LIONLOG_FS.open("/");
+        File file;
+        while (file = dir.openNextFile())
+        {
+            const char *name = file.name();
+            if (*name == '/')
+                ++name; // cores differ on whether the listing carries the slash
+            size_t len = strlen(name);
+            if (len < 5 || len >= sizeof(oldest) || strcmp(name + len - 4, ".log"))
+                continue; // Not a log (or a name we could not hold to delete later)
+            if (!strcmp(name, current))
+                continue; // Skip today's / active log file
+            int m, d, y;
+            // Unlike the ESP8266 branch this checks the conversion count: a *.log
+            // with an off-format name would otherwise feed uninitialised m/d/y into
+            // the comparison below and could win the "oldest" contest.
+            if (sscanf(name, "%02d-%02d-%02d", &m, &d, &y) != 3)
+                continue;
+            if (y > oy)
+                continue;
+            if (y == oy && m > om)
+                continue;
+            if (y == oy && m == om && d > od)
+                continue;
+            od = d;
+            om = m;
+            oy = y;
+            // Keep the name as listed rather than rebuilding it from m/d/y: an
+            // unpadded "1-2-3.log" would rebuild as "01-02-03.log" and delete a
+            // different (or non-existent) file.
+            strcpy(oldest, name);
+        }
+        dir.close();
+
+        bool ok = false;
+        char path[sizeof(oldest) + 1]; // "/" + name + NUL
+        path[0] = 0;
+        if (oldest[0])
+        {
+            snprintf_P(path, sizeof(path), PSTR("/%s"), oldest);
+            ok = LIONLOG_FS.remove(path);
+            Serial.printf_P(PSTR("Deleting FS log %s: %d\n"), path, ok);
+        }
+        UnlockFsSemaphore();
+
+        if (!oldest[0])
+        {
+            Log_P(LvlWarning, PSTR("No deletable log files (keeping today's), nothing to clear"));
+            return false;
+        }
+        Log_P(LvlInfo, PSTR("Deleted %s: %d"), path, ok);
+        return ok;
 #endif
     }
 
@@ -421,12 +505,13 @@ public:
 #endif
 
 #if defined(ESP32)
-        // Must use ASYNC_LOG: a synchronous Log_P() here would try to re-acquire
-        // _fsSemaphore from the same context that holds it, causing a deadlock
-        // (observed in testing). So we hold the semaphore and write via Serial.
-#ifndef ASYNC_LOG
-#error ClearOldLogs on ESP32 requires ASYNC_LOG
-#endif
+        // Progress is reported over Serial, never through Log_P(), for the whole
+        // locked section — in either logging mode, and for two separate reasons:
+        //   * the directory handle is open and being walked, and appending to
+        //     today's .log mid-sweep can disturb that iteration (sync mode);
+        //   * the writer task needs _fsSemaphore, which we are holding (async
+        //     mode) — that is the deadlock this comment used to warn about.
+        // The summary line at the end is logged normally, after the unlock.
         size_t nDeleted = 0;
         if (!TryLockFsSemaphore())
         {

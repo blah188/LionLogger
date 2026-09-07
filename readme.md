@@ -36,10 +36,18 @@ Output: `I 12:34:56 Booted, heap=41234`
   (`LIONLOG_SMALL_BUFFER`, default 96 B) for short lines, with an exact-size
   heap fallback for longer ones (sync) or an exact `String` reserve (async). No
   big always-on buffer.
-- **ESP32 + log clearing:** `ClearOldLogs()` and the filesystem sweep **require
-  `ASYNC_LOG`** on ESP32 — a synchronous sweep deadlocked on the FS semaphore in
-  testing, so the header emits a compile `#error` in that configuration. Either
-  enable `ASYNC_LOG`, or define `NO_LOG_CLEARING` to drop clearing entirely.
+- **ESP32 without `ASYNC_LOG`: one logging task for the whole firmware.** Not
+  "one at a time" — one, period. Synchronous `Log_P()` opens, writes and closes
+  the shared `_logFileSpiffs` member in the caller's own context, so a second
+  logging task closes the `File` handle out from under the first: corruption, not
+  interleaved text. No lock fixes that, which is why this is a rule rather than a
+  mutex. In practice synchronous mode needs a cooperative design — no connector
+  task (`NO_WIFI_TASK`), a synchronous web server (async route callbacks arrive in
+  the AsyncTCP task), and no task of your own that logs; LionWifi turns the first
+  two into `#error`s. `ASYNC_LOG` removes the restriction entirely — `Log_P()` only
+  queues the line and the single writer task owns the file — so it is the ESP32
+  default. ESP8266 is single-threaded and unaffected. Log clearing works in both
+  modes: the sweep keeps the filesystem to itself while it runs.
 
 ## Install
 
@@ -85,15 +93,19 @@ Logger.EnsureFreeSpace(8000, 16000);    // warn/clean below 8 KB, target 16 KB
 if (Logger.IsLowSpace()) { /* light a LED */ }
 ```
 
-To disable all clearing (and let ESP32 build without `ASYNC_LOG`):
-`build_flags = -D NO_LOG_CLEARING`.
+To compile out all clearing and save the flash it takes:
+`build_flags = -D NO_LOG_CLEARING`. `FreeSpaceBytes()` / `IsLowSpace()` remain.
+
+Under `FS_LOW_SPACE_AUTOCLEAN`, `EnsureFreeSpace()` reclaims by calling
+`ClearOldestLogIfNeeded()` in a loop — one dated log per call, oldest first,
+today's file always kept — until the target is met or nothing is left to drop.
 
 ## Compile-time options
 
 | Flag | Effect |
 | ---- | ------ |
 | `LFS` | Use LittleFS instead of SPIFFS. |
-| `ASYNC_LOG` (ESP32) | Offload FS writes to a FreeRTOS task (needs LionRtosTask). |
+| `ASYNC_LOG` (ESP32) | Offload FS writes to a FreeRTOS task (needs LionRtosTask). Required unless the whole firmware logs from a single task — see above. |
 | `TASK_NAME` (ESP32) | Tag each line with the FreeRTOS task name + core. |
 | `TASK_NAME_LIMIT` | Truncate the task name to N chars. |
 | `MAX_LOG_ENTRIES_NUMBER` | Async queue cap (default 16). |
