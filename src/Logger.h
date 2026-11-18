@@ -25,6 +25,17 @@
 //   TASK_NAME  (ESP32)     — tag each line with the FreeRTOS task name + core.
 //   TASK_NAME_LIMIT        — truncate the task name to N chars.
 //   MAX_LOG_ENTRIES_NUMBER — async queue cap (default 16); CORE_LOG — task core.
+//                            Insurance against a busy filesystem, not throughput: see
+//                            the notes below before raising it. Roughly 70-130 bytes
+//                            per queued line, and only while lines are queued.
+//   LIONLOG_WRITER_TICK_MS — async writer also wakes every N ms (default 1000, 0 =
+//                            only on notifications). Needed so a run that could not
+//                            take the FS lock comes back on its own.
+//   LIONLOG_DROP_NEWEST    — when the async queue is full, drop the ARRIVING line
+//                            (one delete) instead of the oldest one (a Pop and a
+//                            delete). Default is to drop the oldest: a log is read
+//                            backwards from the event. Either way the loss is counted
+//                            and reported in the file.
 //   FS_LOW_SPACE_AUTOCLEAN / MAX_LOG_BYTES — auto-clean policy for EnsureFreeSpace.
 //   KILL_STARTUP_LOGS      — delete dateless "no-NTP" logs on boot.
 //   NO_LOG_CLEARING        — compile out all log rotation/cleanup (ClearOldLogs,
@@ -45,6 +56,42 @@
 //    ASYNC_LOG lifts the restriction completely — Log_P() only queues the line, and
 //    the single writer task owns the file. That is why it is the ESP32 default here.
 //    ESP8266 is single-threaded, so none of this applies to it.
+//
+// What ASYNC_LOG costs and what it is safe against (established by measurement and by
+// reading the shipped binaries, 18.11.2026 — do not re-derive it):
+//
+//   * The writer shares exactly ONE thing with the rest of the firmware: the
+//     filesystem. It never touches application state, which is why a cooperative,
+//     single-task firmware can adopt the async LOG without adopting an async web
+//     server or anything else preemptive.
+//   * LittleFS on ESP32 already serializes every VFS call on its own recursive mutex
+//     (all 23 of open/read/write/close/lseek/stat/.../rename/unlink and the directory
+//     calls, with portMAX_DELAY). So concurrent access cannot corrupt the filesystem —
+//     a second task merely blocks inside the call. The FS semaphore here is NOT for
+//     that: it guards SEQUENCES that must not interleave — a generation swap
+//     (remove+rename+rename) against a directory walk, and a walk against the
+//     creation or deletion of a file. Appending a line is not such a sequence, which
+//     is why the synchronous per-line path deliberately does not take it.
+//   * Batching is the real win, not the moved latency. Per line the cost is the
+//     wrapper — a directory lookup on open, a cache flush and a metadata commit on
+//     close, plus a block compaction when the metadata pair fills — so N lines in one
+//     open/close cost far less than N separate cycles, and wear the flash less. On a
+//     hub a single line was measured at up to ~700 ms of CPU when it hit a compaction;
+//     the same lines batched are one such risk instead of sixteen.
+//   * A batch forms from the rate difference, not from the notification count: the
+//     producer needs microseconds, the writer tens of milliseconds, and the drain loop
+//     runs until the queue is empty. In steady state (a line every few seconds) a
+//     batch is one line and nothing is saved — bursts are where this pays.
+//   * The queue cap is insurance for when the writer CANNOT write (the filesystem is
+//     busy), not a throughput parameter. 16 is enough for a quiet node and far too
+//     little for one that logs a burst while serving a file.
+//
+// ⚠️ One piece of reasoning that is NOT the library's to make: "while the web server
+//    streams a file, no new lines can appear, because the handler runs in our own
+//    cooperative task". That is true for a firmware built the way described above —
+//    and false for any firmware with tasks of its own (its producers log
+//    independently). Judge the exposure per project; the library must behave correctly
+//    either way, which is why a failed FS lock keeps the queue instead of dropping it.
 // =============================================================================
 
 #if !defined(ESP8266) && !defined(ESP32)
@@ -87,6 +134,15 @@
 #ifndef CORE_LOG
 #define CORE_LOG 0
 #endif
+// The writer wakes on a notification AND on this period. The timer is not a
+// nicety: a run that could not take the FS lock now returns with the queue
+// intact, and by then its notification is already spent (the event bit is
+// cleared on wake). Without a tick those lines would wait for the next Log()
+// call — which on a quiet node, or while a synchronous web handler streams a
+// file, may be a long way off. 0 = wait for notifications only.
+#ifndef LIONLOG_WRITER_TICK_MS
+#define LIONLOG_WRITER_TICK_MS 1000
+#endif
 #endif
 
 // Stack buffer for the timestamp prefix and short log lines. Lines longer than
@@ -128,6 +184,11 @@ private:
     SemaphoreHandle_t _semaphore;
     Queue<String *> _2Write;
     int _maxQueueSize = 0;
+    // Lines the queue could not hold, since boot. Kept as a number rather than a
+    // log line of its own: the overflow path must stay cheap (it runs exactly when
+    // the system is already behind), so it only counts. The writer then reports
+    // the total INSIDE a batch it has already opened — see FlushLostNotice().
+    uint16_t _lost = 0;
 #endif
 #endif
 
@@ -136,7 +197,10 @@ public:
     // so existing `MyLogger(targets, level, pin)` call sites still compile.
     MyLogger(byte targets = SerialPort, Level level = LvlDebug, int pinCs = -1)
 #ifdef ASYNC_LOG
-    : RtosTask(true)
+    // Waiting task WITH a period: TaskBody() runs on every TaskNotify() and, in
+    // addition, every LIONLOG_WRITER_TICK_MS — see that macro for why the timer
+    // is load-bearing and not decoration.
+    : RtosTask(true, LIONLOG_WRITER_TICK_MS)
 #endif
     {
         (void)pinCs;
@@ -197,13 +261,22 @@ public:
 #endif
     }
 
-    // Try to acquire the FS semaphore with a fixed timeout (ESP32 only).
-    // Returns true if acquired, false if timed out. No-op (true) on ESP8266.
-    bool TryLockFsSemaphore()
+    // Try to acquire the FS semaphore (ESP32 only). Returns true if acquired, false if it
+    // timed out. No-op (true) on ESP8266, which has no such mutex.
+    //
+    // `waitMs = 0` makes it a pure attempt that never blocks. That exists for a caller in
+    // a cooperative loop which must not stall for a second but also must not run while the
+    // flash is being written — the LED strip on a hub is one: its frame is clocked out by
+    // an RMT interrupt that is NOT IRAM-safe, so a flash write (which disables the cache)
+    // starves it mid-frame and the strip latches garbage. Such a caller would rather skip
+    // its turn than wait, and skipping is also what keeps a non-recursive mutex safe if it
+    // is ever reached from a context that already holds this lock.
+    bool TryLockFsSemaphore(uint32_t waitMs = 1000)
     {
 #ifdef ESP32
-        return xSemaphoreTake(_fsSemaphore, pdMS_TO_TICKS(1000)) == pdTRUE;
+        return xSemaphoreTake(_fsSemaphore, pdMS_TO_TICKS(waitMs)) == pdTRUE;
 #else
+        (void)waitMs;
         return true;
 #endif
     }
@@ -216,6 +289,51 @@ public:
 
     uint16_t GetErrorNo() { return _errors; }
     void ResetErrorNo() { _errors = 0; }
+
+    // ---- Async queue, for a diagnostics page -----------------------------------------
+    //
+    // Declared UNCONDITIONALLY and answering zeros in a synchronous build on purpose:
+    // a /status page that shows these must not have to know which mode the library was
+    // compiled in. QueueCap() answers 0 when there is no queue at all, which is the
+    // honest way to say "not applicable" without a second accessor to ask first.
+    //
+    // No locking: these are plain words read for display. A torn value here costs a
+    // wrong digit on a page; taking the queue mutex to print it would let a diagnostics
+    // page block the writer, which is a worse trade.
+    int QueueDepth()
+    {
+#if defined(ESP32) && defined(ASYNC_LOG)
+        return _2Write.Count();
+#else
+        return 0;
+#endif
+    }
+    // High-water mark since boot — the number that actually matters when choosing
+    // MAX_LOG_ENTRIES_NUMBER: the instantaneous depth is almost always 0.
+    int QueuePeak()
+    {
+#if defined(ESP32) && defined(ASYNC_LOG)
+        return _maxQueueSize;
+#else
+        return 0;
+#endif
+    }
+    uint16_t QueueLost()
+    {
+#if defined(ESP32) && defined(ASYNC_LOG)
+        return _lost;
+#else
+        return 0;
+#endif
+    }
+    int QueueCap()
+    {
+#if defined(ESP32) && defined(ASYNC_LOG)
+        return MAX_LOG_ENTRIES_NUMBER;
+#else
+        return 0;
+#endif
+    }
 
 #ifdef LOG_CLEARING_ENABLED
     bool KeepFile(const char *name, int d, int m, int y, int days)
@@ -569,8 +687,34 @@ public:
         }
         if (_2Write.Count() >= MAX_LOG_ENTRIES_NUMBER) // Ups
         {
-            Serial.printf("!!!SKIPPED LOG\n");
+            // Which line dies when the queue is full.
+            //
+            // By default the OLDEST one does: diagnostics are read backwards from the
+            // event, so losing the newest lines is losing exactly the ones that were
+            // wanted. The cost is one Pop() — a memmove of at most
+            // MAX_LOG_ENTRIES_NUMBER pointers — on a path that is already pathological.
+            //
+            // -D LIONLOG_DROP_NEWEST buys that back: dropping the arriving line is one
+            // delete and nothing else. The flag names the deviation, not the norm, so a
+            // node that needs the cheap path says so out loud.
+            //
+            // Either way we only COUNT the loss here and never log it: this runs when
+            // the writer is already behind, and a line about a lost line would need the
+            // very queue that is full. The notice goes out from the writer instead.
+            if (_lost < 0xFFFF)
+                _lost++;
+#ifdef LIONLOG_DROP_NEWEST
+            Serial.printf("!!!SKIPPED LOG (newest, %u total)\n", (unsigned)_lost);
             delete str;
+#else
+            String *oldest = _2Write.Pop();
+            delete oldest; // Pop() on a non-empty queue cannot be NULL — Count() checked above
+            Serial.printf("!!!SKIPPED LOG (oldest, %u total)\n", (unsigned)_lost);
+            _2Write.Push(str);
+            // Deliberately NO TaskNotify() here, although a line was just enqueued: a full
+            // queue means the writer is already behind or stalled on the FS, and poking it
+            // changes nothing. LIONLOG_WRITER_TICK_MS brings it back anyway.
+#endif
         }
         else
         {
@@ -590,26 +734,74 @@ public:
         int cnt = 0;
         bool filesOpened = false;
 
+        // Nothing to write — leave BEFORE touching the FS semaphore. Since the task also
+        // wakes on a timer, every idle tick would otherwise take the filesystem mutex for
+        // nothing, and that mutex is shared with the web server and with SafeFile's
+        // generation swap: an empty wake-up could make a page answer "Server Busy" or a
+        // settings save report failure. Reading the depth without the queue mutex is safe
+        // here — a wrong answer only costs one wasted or one deferred wake-up, and the
+        // timer covers both.
+        //
+        // `_lost` is in the condition so an outstanding loss notice cannot be stranded by
+        // an empty queue. That state should be unreachable (a line is only ever dropped
+        // while the queue is FULL, and the run that empties it writes the notice), but the
+        // check costs one word and removes the need to trust that argument.
+        if (_2Write.Count() == 0 && _lost == 0)
+            return;
+
         // Lock FS semaphore for the entire batch - held while opening files,
         // writing all entries, and closing files.
         if (!TryLockFsSemaphore())
         {
-            // Failed to lock FS - drain queue and output to serial only
-            Serial.println(F("!!!Logger: FS semaphore lock timeout, dumping queue to serial"));
-            while (true)
-            {
-                if (xSemaphoreTake(_semaphore, pdMS_TO_TICKS(5000)) != pdTRUE)
-                    break;
-                String *str = _2Write.Pop();
-                xSemaphoreGive(_semaphore);
-                if (str == NULL)
-                    break;
-                Serial.print('!');
-                Serial.print(str->c_str());
-                delete str;
-                ++cnt;
-            }
+            // Could not get the filesystem: come back later with the queue INTACT.
+            //
+            // It used to drain the queue to Serial and delete it, which on a node whose
+            // serial port nobody watches is simply silent loss — and it happened at the
+            // worst possible moment, while something else (a file download, a config
+            // save) was holding the FS. Lines are cheap to keep and impossible to
+            // recover, so keeping them is the only defensible choice.
+            //
+            // Nothing re-arms the notification here: the event bit was consumed by the
+            // wake-up that brought us in. LIONLOG_WRITER_TICK_MS is what guarantees the
+            // retry — with the tick disabled (0) these lines wait for the next Log()
+            // call, which is why 0 is a deliberate choice and not a tuning knob.
+            Serial.println(F("!!!Logger: FS semaphore lock timeout, keeping queue for later"));
             return;
+        }
+
+        // A gap belongs IN the file, not only on a serial port nobody reads. Written
+        // first, because the lines that were dropped are older than the ones about to go
+        // out (the default policy drops from the front of the queue), so this is where
+        // the hole actually is.
+        //
+        // It costs one extra line inside a batch that is opened anyway — no extra
+        // open/close, which is the whole reason the counting is split from the
+        // reporting. Its timestamp is the moment of the FLUSH, not of the loss; the
+        // surrounding lines bracket the real window.
+        //
+        // Read and cleared under the QUEUE mutex, not bare: `_lost` is incremented there
+        // too, and a read-modify-write race would quietly forgive a loss. Taking the
+        // queue mutex while holding the filesystem one is the order this file already
+        // uses below, in the drain loop — not a new nesting.
+        uint16_t lost = 0;
+        if (xSemaphoreTake(_semaphore, pdMS_TO_TICKS(1000)) == pdTRUE)
+        {
+            lost = _lost;
+            _lost = 0;
+            xSemaphoreGive(_semaphore);
+        }
+        if (lost > 0)
+        {
+            PrepareLogEntry();
+            filesOpened = true;
+            char notice[LIONLOG_SMALL_BUFFER];
+            PrepareTimestamp(LvlError, notice);
+            size_t at = strlen(notice);
+            snprintf_P(notice + at, sizeof(notice) - at,
+                       PSTR("!!! %u log line(s) lost: queue of %d was full\n"),
+                       (unsigned)lost, (int)MAX_LOG_ENTRIES_NUMBER);
+            Write2Log(notice);
+            _lost -= lost;
         }
 
         while (true)

@@ -3,6 +3,66 @@
 All notable changes to LionLogger are documented here.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.2.0] - 2026-11-18
+
+Async queue behaviour: a busy filesystem must not cost log lines. Prompted by a
+measurement on a hub where a scene cascade of four instant actions took 1.5 s, almost
+all of it inside the log writes — and where an earlier async attempt had been abandoned
+because a 16-line queue dropped the overflow of exactly such a burst.
+
+### Added
+- `LIONLOG_WRITER_TICK_MS` (default 1000, 0 = notifications only): the async writer now
+  wakes on a notification **and** on a period. Load-bearing rather than cosmetic — a run
+  that cannot take the FS lock returns with the queue intact, and its notification is
+  already spent by then (the event bit is cleared on wake), so without a tick those
+  lines would wait for the next `Log()` call.
+- `LIONLOG_DROP_NEWEST`: when the queue is full, drop the arriving line (one `delete`)
+  instead of the oldest (a `Pop` plus a `delete`). The flag names the deviation; the
+  default is to drop the **oldest**, because a log is read backwards from the event and
+  losing the newest lines loses exactly the wanted ones.
+- Queue accessors for a diagnostics page: `QueueDepth()`, `QueuePeak()`, `QueueLost()`,
+  `QueueCap()`. Declared unconditionally and answering zeros in a synchronous build or on
+  ESP8266, so a `/status` page need not know which mode the library was compiled in. No
+  locking — a torn value costs one wrong digit, while taking the queue mutex would let a
+  diagnostics page block the writer.
+- Lost lines are reported **in the log file**, not only on a serial port nobody watches:
+  one `!!! N log line(s) lost: queue of M was full`, written inside a batch that is
+  opened anyway (no extra open/close) and ahead of the surviving lines, which is where
+  the hole actually is. Its timestamp is the flush, not the loss.
+
+- `TryLockFsSemaphore(waitMs = 1000)` takes an optional timeout. `0` is a pure attempt
+  that never blocks, for a caller in a cooperative loop that must not stall for a second
+  yet must not run while the flash is being written — an addressable LED strip is the
+  case that prompted it: its frame is clocked out by an RMT interrupt that is not
+  IRAM-safe, so a flash write starves it mid-frame. All existing call sites keep the old
+  behaviour.
+
+### Changed
+- **A failed FS-semaphore take no longer destroys the queue.** `TaskBody()` used to drain
+  it to Serial and delete the lines; it now returns, leaving them for the next run. The
+  old behaviour was silent loss on a node whose serial port nobody reads, and it struck
+  at the worst moment — while a file download or a settings save held the filesystem.
+- `TaskBody()` checks for an empty queue **before** taking the FS semaphore. With the new
+  tick an idle wake-up would otherwise claim the filesystem mutex for nothing, and that
+  mutex is shared with the web server and with `SafeFile`'s generation swap: an empty
+  wake could turn into a "Server Busy" page or a settings save reporting failure.
+- Overflow does not notify the writer. A full queue means it is already behind or stalled
+  on the filesystem, so poking it changes nothing, and the tick brings it back anyway.
+
+### Documentation
+- The header now records what the async mode is safe against and what it costs, so it
+  need not be re-derived: LittleFS already serializes every VFS call on its own recursive
+  mutex (established from the shipped archive), so the FS semaphore here guards
+  *sequences*, not operations; the writer shares only the filesystem with the firmware,
+  which is what lets a cooperative single-task design adopt the async log without
+  anything else preemptive; batching is the actual win, because the per-line cost is the
+  open/close wrapper plus an occasional metadata compaction; and a batch forms from the
+  producer/writer rate difference, not from notification counts, so a quiet node saves
+  nothing while a bursty one saves a lot.
+- Marked explicitly as **not** the library's reasoning: "while the web server streams a
+  file no new lines can appear". True only for a firmware that is one cooperative task,
+  false wherever producers live in their own tasks.
+
 ## [1.1.0] - 2026-09-06
 
 ### Added
