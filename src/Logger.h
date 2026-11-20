@@ -28,6 +28,16 @@
 //                            Insurance against a busy filesystem, not throughput: see
 //                            the notes below before raising it. Roughly 70-130 bytes
 //                            per queued line, and only while lines are queued.
+//   LIONLOG_QUEUE_BYTES    — make the async queue a byte ring of this size (512..196608),
+//                            allocated once on the first line, instead of a heap String
+//                            per line (two malloc/free pairs each, for as long as the
+//                            node lives). No default: without it the queue above stays.
+//                            With it MAX_LOG_ENTRIES_NUMBER is ignored (and warned
+//                            about), QueueCap() answers 0 and QueueBytes*() take over.
+//                            A line longer than a third of the ring is cut and ends in
+//                            " [cut]". While a line is being written to flash it cannot
+//                            be dropped, so an overflow in that window loses the
+//                            ARRIVING line whatever the drop policy says.
 //   LIONLOG_WRITER_TICK_MS — async writer also wakes every N ms (default 1000, 0 =
 //                            only on notifications). Needed so a run that could not
 //                            take the FS lock comes back on its own.
@@ -127,6 +137,21 @@
 #ifdef ASYNC_LOG
 #include <RtosTask.h>
 #include <Array.h>
+// LIONLOG_QUEUE_BYTES switches the queue from heap Strings to a byte ring of that size,
+// allocated once. It is the switch AND the size on purpose: there is no default, so a
+// firmware that did not ask keeps the old queue untouched.
+#ifdef LIONLOG_QUEUE_BYTES
+#define LIONLOG_RING
+#ifdef MAX_LOG_ENTRIES_NUMBER
+#warning "MAX_LOG_ENTRIES_NUMBER is ignored: LIONLOG_QUEUE_BYTES sizes the log queue in bytes"
+#endif
+// A line may take at most a third of the ring (see RingMaxText), and the smallest ring
+// must still hold an ordinary line with its prefix. The upper bound is not about RAM:
+// record lengths are 16-bit, and a third of this is the largest one they can describe.
+#if (LIONLOG_QUEUE_BYTES) < 512 || (LIONLOG_QUEUE_BYTES) > 196608
+#error "LIONLOG_QUEUE_BYTES must be between 512 and 196608"
+#endif
+#endif
 #ifndef MAX_LOG_ENTRIES_NUMBER
 #define MAX_LOG_ENTRIES_NUMBER 16
 #endif
@@ -182,7 +207,28 @@ private:
     SemaphoreHandle_t _fsSemaphore;
 #ifdef ASYNC_LOG
     SemaphoreHandle_t _semaphore;
+#ifdef LIONLOG_RING
+    // The ring. A record is a 16-bit length followed by that many bytes of text — the
+    // line with its '\n' and terminating null, so the writer can hand it out as a C
+    // string. A record never wraps: one that does not fit before the end of the buffer
+    // starts at offset 0, and the bytes left behind are marked skipped (RING_SKIP in the
+    // length field, or implied when fewer than two bytes remain).
+    //
+    // Everything below is guarded by `_semaphore`, with ONE exception: the text of the
+    // record at `_tail` while `_pinned` is set. The writer reads that one without the
+    // mutex, for as long as the flash write takes; nobody else may move `_tail` past it.
+    uint8_t *_ring = nullptr; // allocated on the first line, not in the constructor: this
+                              // is a global object, built before the heap knows of PSRAM
+    size_t _head = 0;         // where the next record goes
+    size_t _tail = 0;         // the oldest record
+    size_t _used = 0;         // bytes from _tail to _head, skipped ones included
+    size_t _usedPeak = 0;
+    int _lines = 0;           // records in the ring
+    bool _pinned = false;     // the writer is writing the record at _tail
+    static const uint16_t RING_SKIP = 0xFFFF;
+#else
     Queue<String *> _2Write;
+#endif
     int _maxQueueSize = 0;
     // Lines the queue could not hold, since boot. Kept as a number rather than a
     // log line of its own: the overflow path must stay cheap (it runs exactly when
@@ -303,7 +349,11 @@ public:
     int QueueDepth()
     {
 #if defined(ESP32) && defined(ASYNC_LOG)
+#ifdef LIONLOG_RING
+        return _lines;
+#else
         return _2Write.Count();
+#endif
 #else
         return 0;
 #endif
@@ -326,10 +376,39 @@ public:
         return 0;
 #endif
     }
+    // In LINES, so it is 0 for the byte ring as well: a ring has no line capacity to
+    // report. A page that draws "depth/peak/cap" asks QueueBytesCap() for that mode.
     int QueueCap()
     {
-#if defined(ESP32) && defined(ASYNC_LOG)
+#if defined(ESP32) && defined(ASYNC_LOG) && !defined(LIONLOG_RING)
         return MAX_LOG_ENTRIES_NUMBER;
+#else
+        return 0;
+#endif
+    }
+    // The same three numbers in bytes; all zero unless the queue is a ring
+    // (LIONLOG_QUEUE_BYTES). Used bytes include record headers and the skipped tail of
+    // the buffer, so the peak can be compared with the cap directly.
+    size_t QueueBytes()
+    {
+#ifdef LIONLOG_RING
+        return _used;
+#else
+        return 0;
+#endif
+    }
+    size_t QueueBytesPeak()
+    {
+#ifdef LIONLOG_RING
+        return _usedPeak;
+#else
+        return 0;
+#endif
+    }
+    size_t QueueBytesCap()
+    {
+#ifdef LIONLOG_RING
+        return LIONLOG_QUEUE_BYTES;
 #else
         return 0;
 #endif
@@ -677,6 +756,178 @@ public:
 #endif // LOG_CLEARING_ENABLED
 
 #ifdef ASYNC_LOG
+#ifdef LIONLOG_RING
+    // ---- The byte ring (LIONLOG_QUEUE_BYTES) ----------------------------------------
+    //
+    // Longest text a record may carry, '\n' and null included: a third of the ring.
+    // Why a third and not "whatever fits": the record being written to flash is pinned,
+    // it can be neither dropped nor moved, and a new record must lie in one piece on one
+    // side of it. With a pinned record of length L in the worst place the free space is
+    // two pieces of (N - L) / 2, and a new record of the same L fits one of them only if
+    // L <= N / 3. Up to that size a line is lost to a full ring and to nothing else;
+    // above it, placement would depend on where the pinned record happens to sit.
+    static size_t RingMaxText() { return (size_t)(LIONLOG_QUEUE_BYTES) / 3 - 2; }
+
+    uint16_t RingLenAt(size_t at) const
+    {
+        uint16_t n;
+        memcpy(&n, _ring + at, sizeof(n)); // records are not aligned
+        return n;
+    }
+
+    // Step _tail over the record it points at — the record is gone after this. Queue
+    // mutex held; never called while that record is pinned, except by RingUnpin().
+    void RingAdvanceTail()
+    {
+        const size_t N = LIONLOG_QUEUE_BYTES;
+        const size_t rec = (size_t)RingLenAt(_tail) + sizeof(uint16_t);
+        _tail += rec;
+        _used -= rec;
+        _lines--;
+        if (_lines == 0)
+        {
+            // Empty: start over from offset 0. In steady state (a line every few seconds,
+            // written at once) every record therefore begins at 0 and nothing is ever
+            // skipped; the wrap logic only works during bursts.
+            _head = _tail = 0;
+            _used = 0;
+            return;
+        }
+        // The next record is either right here or, if the producer had no room before
+        // the end of the buffer, at offset 0. The length is not read when fewer than two
+        // bytes remain — the producer could not have written a marker there either.
+        if (N - _tail < sizeof(uint16_t) || RingLenAt(_tail) == RING_SKIP)
+        {
+            _used -= N - _tail;
+            _tail = 0;
+        }
+    }
+
+    // Producer, step 1: make room for `textLen` bytes of text (at most RingMaxText())
+    // and return where to put them. NULL = the line is lost, and has been counted.
+    //
+    // ON SUCCESS THE QUEUE MUTEX IS HELD. The caller formats the line in place and calls
+    // RingEnd(). Holding the mutex across one vsnprintf is deliberate: the record is
+    // already linked into the ring, and the writer must not see it half-written.
+    char *RingBegin(size_t textLen)
+    {
+        if (xSemaphoreTake(_semaphore, pdMS_TO_TICKS(1000)) != pdTRUE)
+        {
+            Serial.println(F("!!!Logger: dropping log entry\n"));
+            return NULL;
+        }
+        const size_t N = LIONLOG_QUEUE_BYTES;
+        if (!_ring)
+            _ring = (uint8_t *)malloc(N); // once; a failure is retried on the next line
+
+        const size_t rec = textLen + sizeof(uint16_t);
+        size_t at = 0, skip = 0;
+        bool fits = false;
+        while (_ring)
+        {
+            // In one piece at _head, or from offset 0 with the rest of the buffer skipped.
+            // Recomputed on every pass: dropping the last record resets _head.
+            at = _head;
+            skip = 0;
+            if (N - at < rec)
+            {
+                skip = N - at;
+                at = 0;
+            }
+            // Everything in use lies between _tail and _head, so the new bytes — skipped
+            // ones included — fit exactly when that many are free.
+            if (skip + rec <= N - _used)
+            {
+                fits = true;
+                break;
+            }
+#ifndef LIONLOG_DROP_NEWEST
+            // Full: the OLDEST line goes (a log is read backwards from the event) — unless
+            // the writer has it pinned. Then nothing can be dropped at all, because room
+            // is only ever reclaimed from the tail, and the arriving line is lost instead.
+            if (!_pinned && _lines > 0)
+            {
+                RingAdvanceTail();
+                if (_lost < 0xFFFF)
+                    _lost++;
+                Serial.printf("!!!SKIPPED LOG (oldest, %u total)\n", (unsigned)_lost);
+                continue;
+            }
+#endif
+            break;
+        }
+        if (!fits)
+        {
+            if (_lost < 0xFFFF)
+                _lost++;
+            Serial.printf("!!!SKIPPED LOG (newest, %u total)\n", (unsigned)_lost);
+            xSemaphoreGive(_semaphore);
+            return NULL;
+        }
+
+        if (skip >= sizeof(uint16_t))
+        {
+            const uint16_t marker = RING_SKIP;
+            memcpy(_ring + _head, &marker, sizeof(marker));
+        }
+        const uint16_t len = (uint16_t)textLen;
+        memcpy(_ring + at, &len, sizeof(len));
+        _head = at + rec;
+        if (_head == N)
+            _head = 0;
+        _used += skip + rec;
+        _lines++;
+        return (char *)(_ring + at + sizeof(uint16_t));
+    }
+
+    // Finish a record of `len` bytes whose last two are still unwritten: '\n' and the
+    // null — or, for a line that had to be shortened to RingMaxText(), a visible mark
+    // over its last bytes. A cut line must say so in the file: a silently shortened
+    // line reads as a complete one.
+    static void RingSeal(char *text, size_t len, bool cut)
+    {
+        static const char mark[] = " [cut]\n"; // sizeof counts the null too
+        if (cut)
+            memcpy(text + len - sizeof(mark), mark, sizeof(mark));
+        else
+        {
+            text[len - 2] = '\n';
+            text[len - 1] = 0;
+        }
+    }
+
+    // Producer, step 2: the line is in place. Releases the queue mutex.
+    void RingEnd()
+    {
+        if (_used > _usedPeak)
+            _usedPeak = _used;
+        if (_lines > _maxQueueSize)
+        {
+            _maxQueueSize = _lines;
+            Serial.printf("*!* New max log queue count: %d\n", _maxQueueSize);
+        }
+        xSemaphoreGive(_semaphore);
+        TaskNotify();
+    }
+
+    // Writer: pin the oldest record and return its text, NULL when the ring is empty.
+    // Queue mutex held. The text stays valid, and readable WITHOUT the mutex, until
+    // RingUnpin().
+    const char *RingPin()
+    {
+        if (_lines == 0)
+            return NULL;
+        _pinned = true;
+        return (const char *)(_ring + _tail + sizeof(uint16_t));
+    }
+
+    // Writer: the pinned record is in the file — release it. Queue mutex held.
+    void RingUnpin()
+    {
+        _pinned = false;
+        RingAdvanceTail();
+    }
+#else
     void Add2Write(String *str)
     {
         if (xSemaphoreTake(_semaphore, pdMS_TO_TICKS(1000)) != pdTRUE)
@@ -728,6 +979,7 @@ public:
         }
         xSemaphoreGive(_semaphore);
     }
+#endif // LIONLOG_RING
 
     virtual void TaskBody()
     {
@@ -746,8 +998,13 @@ public:
         // an empty queue. That state should be unreachable (a line is only ever dropped
         // while the queue is FULL, and the run that empties it writes the notice), but the
         // check costs one word and removes the need to trust that argument.
+#ifdef LIONLOG_RING
+        if (_lines == 0 && _lost == 0)
+            return;
+#else
         if (_2Write.Count() == 0 && _lost == 0)
             return;
+#endif
 
         // Lock FS semaphore for the entire batch - held while opening files,
         // writing all entries, and closing files.
@@ -797,13 +1054,52 @@ public:
             char notice[LIONLOG_SMALL_BUFFER];
             PrepareTimestamp(LvlError, notice);
             size_t at = strlen(notice);
+#ifdef LIONLOG_RING
+            snprintf_P(notice + at, sizeof(notice) - at,
+                       PSTR("!!! %u log line(s) lost: queue of %u bytes was full\n"),
+                       (unsigned)lost, (unsigned)(LIONLOG_QUEUE_BYTES));
+#else
             snprintf_P(notice + at, sizeof(notice) - at,
                        PSTR("!!! %u log line(s) lost: queue of %d was full\n"),
                        (unsigned)lost, (int)MAX_LOG_ENTRIES_NUMBER);
+#endif
             Write2Log(notice);
-            _lost -= lost;
+            // `_lost` was already zeroed above, under the queue mutex. A second
+            // `_lost -= lost` used to stand here: on an unsigned counter that turned 0
+            // into 65536 - lost, and the writer then reported a phantom loss on every
+            // tick, alternating between that number and the real one.
         }
 
+#ifdef LIONLOG_RING
+        while (true)
+        {
+            if (xSemaphoreTake(_semaphore, pdMS_TO_TICKS(5000)) != pdTRUE)
+                break;
+            const char *text = RingPin();
+            xSemaphoreGive(_semaphore);
+            if (text == NULL)
+                break;
+
+            if (!filesOpened)
+            {
+                PrepareLogEntry();
+                filesOpened = true;
+            }
+
+            // Straight from the ring, without the queue mutex: this is the slow part (a
+            // flash write, up to hundreds of milliseconds on a compaction), and producers
+            // must keep queueing meanwhile. The pin is what makes it safe.
+            Write2Log(text);
+
+            // No timeout here, unlike everywhere else: giving up would leave the record
+            // pinned forever, and with it the whole ring. The wait is bounded anyway — a
+            // producer holds this mutex for one vsnprintf.
+            xSemaphoreTake(_semaphore, portMAX_DELAY);
+            RingUnpin();
+            xSemaphoreGive(_semaphore);
+            ++cnt;
+        }
+#else
         while (true)
         {
             if (xSemaphoreTake(_semaphore, pdMS_TO_TICKS(5000)) != pdTRUE)
@@ -823,6 +1119,7 @@ public:
             delete str;
             ++cnt;
         }
+#endif
 
         if (filesOpened)
             FinishLogEntry(false);
@@ -850,7 +1147,25 @@ public:
             bodyLen = 0;
         int total = prefixLen + bodyLen + 1; // including the terminating null
 
-#ifdef ASYNC_LOG
+#if defined(LIONLOG_RING)
+        // ESP32 async, byte ring: format straight into the queue — no allocation at all.
+        (void)total;
+        size_t need = (size_t)prefixLen + (size_t)bodyLen + 2; // '\n' and the null
+        const bool cut = need > RingMaxText();
+        if (cut)
+            need = RingMaxText();
+        char *buffer = RingBegin(need);
+        if (!buffer)
+            return; // lost and counted — see RingBegin()
+        memcpy(buffer, small, prefixLen);
+        va_start(ap, format);
+        // Size leaves the last byte for RingSeal(): vsnprintf's own null lands where the
+        // '\n' goes, and on a cut line it simply stops early.
+        vsnprintf_P(buffer + prefixLen, need - 1 - prefixLen, format, ap);
+        va_end(ap);
+        RingSeal(buffer, need, cut);
+        RingEnd();
+#elif defined(ASYNC_LOG)
         // ESP32 async: own the line in a heap String so it can be queued.
         String *logEntry = new String();
         if (!logEntry->reserve(total + 1)) // +1 for the trailing '\n'
@@ -907,6 +1222,19 @@ public:
         Write2Log(prefix);
         Write2Log(data);
         FinishLogEntry();
+#elif defined(LIONLOG_RING)
+        const size_t prefixLen = strlen(prefix);
+        size_t need = prefixLen + strlen(data) + 2; // '\n' and the null
+        const bool cut = need > RingMaxText();
+        if (cut)
+            need = RingMaxText();
+        char *buffer = RingBegin(need);
+        if (!buffer)
+            return; // lost and counted — see RingBegin()
+        memcpy(buffer, prefix, prefixLen);
+        memcpy(buffer + prefixLen, data, need - 2 - prefixLen);
+        RingSeal(buffer, need, cut);
+        RingEnd();
 #else
         auto str = new String();
         if (!str->reserve(strlen(prefix) + strlen(data) + 2)) // +2: '\n' and null

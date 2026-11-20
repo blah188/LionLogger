@@ -1,6 +1,6 @@
 {
   "name": "LionLogger",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Small leveled logger for ESP8266 / ESP32 (Arduino). Logs to Serial and/or the internal filesystem (SPIFFS or LittleFS) with level filtering, dated log files, size/age-based rotation and free-space management. Optional async (FreeRTOS) logging on ESP32. Non-copyable single-instance logger.",
   "keywords": "logging, logger, log, esp8266, esp32, spiffs, littlefs, freertos, embedded, arduino",
   "repository": {

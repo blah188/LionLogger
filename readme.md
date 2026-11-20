@@ -108,7 +108,8 @@ today's file always kept — until the target is met or nothing is left to drop.
 | `ASYNC_LOG` (ESP32) | Offload FS writes to a FreeRTOS task (needs LionRtosTask). Required unless the whole firmware logs from a single task — see above. |
 | `TASK_NAME` (ESP32) | Tag each line with the FreeRTOS task name + core. |
 | `TASK_NAME_LIMIT` | Truncate the task name to N chars. |
-| `MAX_LOG_ENTRIES_NUMBER` | Async queue cap (default 16). |
+| `MAX_LOG_ENTRIES_NUMBER` | Async queue cap in lines (default 16). Ignored when `LIONLOG_QUEUE_BYTES` is set. |
+| `LIONLOG_QUEUE_BYTES` | Make the async queue a byte ring of this size (512..196608), allocated once, instead of a heap `String` per line. No default — it is the switch and the size. Lines longer than a third of the ring are cut and end in ` [cut]`. |
 | `CORE_LOG` | Core the async log task is pinned to (default 0). |
 | `FS_LOW_SPACE_AUTOCLEAN` / `MAX_LOG_BYTES` | Auto-clean policy for `EnsureFreeSpace`. |
 | `KILL_STARTUP_LOGS` | Delete dateless "no-NTP" logs on boot. |

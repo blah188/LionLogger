@@ -3,6 +3,48 @@
 All notable changes to LionLogger are documented here.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.3.0] - 2026-11-20
+
+The async queue can be a byte ring instead of a heap `String` per line. The old queue took
+two `malloc`/`free` pairs for every line, for as long as the node lived; its cap limited
+the peak but reserved nothing. Opt-in: without the new flag nothing changes.
+
+### Added
+- `LIONLOG_QUEUE_BYTES` (512..196608, no default): the switch **and** the size. The ring
+  is allocated once, on the first line; the producer formats straight into it and the
+  writer hands the text to the filesystem from there, so a line costs no allocation at
+  all. A plain `malloc`, so on a board with PSRAM a large ring lands there on its own.
+  With the flag set `MAX_LOG_ENTRIES_NUMBER` is ignored, and a `#warning` says so.
+- `QueueBytes()`, `QueueBytesPeak()`, `QueueBytesCap()`: the queue in bytes, for a
+  diagnostics page. All zero unless the queue is a ring. `QueueCap()` (in lines) answers
+  0 for a ring — it has no line capacity — so a page drawing "peak of cap" should ask
+  `QueueBytesCap()` first.
+
+### Behaviour of the ring, where it differs from the old queue
+- A line longer than a third of the ring is cut and ends in ` [cut]`. A third, because
+  the line being written to flash is pinned in place: it can be neither dropped nor
+  moved, and a new record must fit in one piece on one side of it.
+- While a line is being written to flash, an overflow loses the **arriving** line
+  whatever the drop policy says — room is only reclaimed from the tail, and the tail is
+  pinned. Outside that window the oldest line goes, as before.
+- The loss notice reads `queue of N bytes was full`.
+
+### Fixed
+- Phantom loss notices. The writer cleared the loss counter under the queue mutex and
+  then subtracted the reported number from it once more; on an unsigned counter that
+  turned 0 into 65536 − N, so after the first real loss a notice was written on every
+  writer tick, alternating between that number and the real one. Present since 1.2.0, in
+  both queue modes.
+
+### Measured (ESP32-C3, single core, 20.11.2026)
+- `Log_P`: 331–365 µs per line with the ring against 407–429 µs with the `String` queue.
+- A 2 KB ring keeps 21–22 lines of an overflowing burst, a 32 KB ring about 355; the
+  16-line queue kept 16. Every loss matched the notice in the file, no damaged lines.
+- Heap fragmentation was **not** shown to improve on a bench: the largest free block was
+  the same after 40 000 lines in both modes. A burst of same-sized lines on an otherwise
+  idle node returns its blocks where it took them; whether the ring helps a busy node is
+  still to be measured there.
+
 ## [1.2.0] - 2026-11-18
 
 Async queue behaviour: a busy filesystem must not cost log lines. Prompted by a
